@@ -44,7 +44,7 @@ Most switches are env vars, so each change can be turned off for an A/B run. [`s
 
 ## Quants
 
-- `q6dense`: Unsloth UD-Q3_K_XL with the non-expert tensors re-quantized from the original Q8_0 to Q6_K using the Unsloth imatrix ([`tools/q6dense.py`](tools/q6dense.py)). KLD 0.0384.
+- `q6dense`: Unsloth UD-Q3_K_XL with the non-expert tensors re-quantized from the original Q8_0 to Q6_K using the Unsloth imatrix ([`tools/q6dense.py`](tools/q6dense.py)). KLD 0.0384 against 0.034 for the stock file: it gives up a little quality to free about 400 MiB for MTP and context.
 - `Q6Dense-VisionFast` (17,148 MiB): q6dense plus some expert tensors (blocks 0-15 down, blocks 32-39) copied bit-exact from Unsloth UD-IQ3_S, and the MTP layer experts quantized from Q8_0 to IQ3_S ([`tools/build_vision_hybrid.py`](tools/build_vision_hybrid.py) `vision-fast`). Nothing is quantized twice. KLD 0.0466, battery 17/21. It frees about 0.9 GB for the vision projector.
 - `UD-IQ4_XS`: Unsloth, unchanged, 19.57 GB. KLD 0.0354, the lowest we measured.
 - Vision projector: the official mmproj Q8_0 with the `v.blk.*` tensors at Q5_0 (486.6 MiB). It scored the same 13/13 as Q8_0 on our image set, and a 1080p screenshot takes about 1.4 s on the GPU.
