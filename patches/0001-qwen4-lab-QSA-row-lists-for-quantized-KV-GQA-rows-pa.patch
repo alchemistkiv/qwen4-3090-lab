@@ -1,0 +1,271 @@
+From 4912669f301ad03ba21a870be139ff1a037400ae Mon Sep 17 00:00:00 2001
+From: Kivanc <93935225+alchemistkiv@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 09:21:58 +0300
+Subject: [PATCH 1/8] qwen4-lab: QSA row lists for quantized KV, GQA rows path
+ (opt-in), indexer cache type override, MTP kpool input fix (issue 30860)
+
+The MTP k-pool input change is the diff posted in upstream issue #30860.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn-vec.cuh | 14 ++++-
+ ggml/src/ggml-cuda/fattn.cu      |  3 +-
+ src/llama-memory-hybrid-idx.cpp  | 13 ++++-
+ src/models/models.h              |  6 +-
+ src/models/qwen4exp.cpp          | 95 ++++++++++++++++++++++++++++++--
+ 5 files changed, 120 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index 0ea46cc..a5a56cc 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -574,7 +574,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
+     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
+     const int nwarps   = nthreads / WARP_SIZE;
+     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
+-    if constexpr (cols_per_block == 1 && !use_logit_softcap) {
++    if constexpr ((cols_per_block == 1 || cols_per_block == 2 || cols_per_block == 8) && !use_logit_softcap) {
+         if (dst->src[5]) {
+             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
+         }
+@@ -599,8 +599,16 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
+     float logit_softcap;
+     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+ 
+-    // the kv_rows variant exists for one query per sequence without softcap
+-    GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
++    // the kv_rows variant exists without softcap; qwen4-lab: also for the 8 gqa heads of a slice as query rows
++    GGML_ASSERT(!dst->src[5] || logit_softcap == 0.0f);
++
++    if constexpr (D == 256) {
++        static const bool vec8 = [] { const char * e = getenv("LLAMA_QSA_VEC8"); return e && e[0] == '1'; }();
++        if (dst->src[5] && Q->ne[1] == 8 && vec8) {
++            ggml_cuda_flash_attn_ext_vec_case_impl<D, 8, type_K, type_V, false>(ctx, dst);
++            return;
++        }
++    }
+ 
+     if (Q->ne[1] == 1) {
+         constexpr int cols_per_block = 1;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f19ed62..7c93ba7 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -777,7 +777,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
+         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
+             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+-            Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
++            (Q->ne[1] == 1 || (Q->ne[0] == 256 && Q->ne[1] == 8)) && logit_softcap == 0.0f &&
++            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+         if (vec_rows) {
+             return BEST_FATTN_KERNEL_VEC;
+         }
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d59..587f16d 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -1,3 +1,5 @@
++#include <cstring>
++#include <cstdlib>
+ #include "llama-memory-hybrid-idx.h"
+ 
+ #include "llama-impl.h"
+@@ -65,8 +67,17 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+ 
+         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+ 
++        // qwen4-lab: LLAMA_IDX_TYPE=f16|q8_0|bf16 overrides the indexer cache type (default: same as the attention K cache)
++        ggml_type type_idx = type_k;
++        if (const char * e = getenv("LLAMA_IDX_TYPE")) {
++            if (!strcmp(e, "f16"))  { type_idx = GGML_TYPE_F16; }
++            if (!strcmp(e, "bf16")) { type_idx = GGML_TYPE_BF16; }
++            if (!strcmp(e, "q8_0")) { type_idx = GGML_TYPE_Q8_0; }
++        }
++        LLAMA_LOG_INFO("%s: indexer cache type = %s\n", __func__, ggml_type_name(type_idx));
++
+         return new llama_kv_cache(
+-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
++            model, no_alloc, hparams_idx, type_idx, type_v, v_trans, offload, unified,
+             kv_size, n_seq_max, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_");
+     }()) {}
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..d4098d2 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3193,7 +3193,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * sel,
+                         int64_t   n_sel,
+                           float   kq_scale,
+-                            int   il);
++                            int   il,
++                    ggml_tensor * rows = nullptr);
+ 
+         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
+         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+@@ -3204,7 +3205,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+           llm_graph_input_kpool * inp_kpool,
+                     ggml_tensor * cur,
+                     ggml_tensor * inp_pos,
+-                            int   il);
++                            int   il,
++                    ggml_tensor ** rows_out = nullptr);
+ 
+         ggml_tensor * build_layer_attn_linear(
+              llm_graph_input_rs * inp,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12e..65f7c00 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -4,6 +4,7 @@
+ #include "llama-memory-recurrent.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cinttypes>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+@@ -813,6 +814,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
+     ggml_set_input(inp->new_pool_pos);
+ 
++    // qwen4-lab (issue 30860): the MTP draft graph may not read these, but set_input fills them
++    ggml_build_forward_expand(gf, inp->k_idxs);
++    ggml_build_forward_expand(gf, inp->new_pool_idxs);
++    ggml_build_forward_expand(gf, inp->new_pool_rep);
++    ggml_build_forward_expand(gf, inp->new_pool_pos);
++
+     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
+ }
+ 
+@@ -823,7 +830,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         llm_graph_input_kpool *                 inp_kpool,
+         ggml_tensor *                           cur,
+         ggml_tensor *                           inp_pos,
+-        int                                     il) {
++        int                                     il,
++        ggml_tensor **                          rows_out) {
+     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+ 
+     const int64_t idx_dim = hparams.indexer_head_size;
+@@ -889,6 +897,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
++    // qwen4-lab: row lists for quantized caches. the vec kernel then reads only the picked rows in place,
++    // instead of scanning the whole cache with an additive mask. returns the mask, rows go to *rows_out
++    if (rows_out) {
++        const int64_t n_kv = inp_kpool->n_kv;
++        ggml_tensor * sidx = ggml_get_rows(ctx0, inp_kpool->pool_idxs, ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens));
++        sidx = ggml_reshape_2d(ctx0, sidx, kpool*n_top_pool, n_tokens);
++        sidx = ggml_concat(ctx0, sidx, inp_kpool->tail_idxs, 0); // [n_sel, n_tokens]
++        const int64_t ns = sidx->ne[0];
++        GGML_ASSERT(ns == inp_kpool->n_sel);
++
++        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
++        ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
++        live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
++        ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
++        live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
++        ggml_tensor * live  = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens], 1 = live
++        ggml_tensor * idx_f = ggml_cast(ctx0, sidx, GGML_TYPE_F32);
++
++        // the vec kernel walks the rows in steps of FATTN_KQ_STRIDE (256): pad with dead slots
++        const int64_t pad = GGML_PAD(ns, 256) - ns;
++        if (pad > 0) {
++            live  = ggml_pad(ctx0, live,  (int) pad, 0, 0, 0);
++            idx_f = ggml_pad(ctx0, idx_f, (int) pad, 0, 0, 0);
++        }
++        // live -> cell, dead -> -1
++        ggml_tensor * rows_f = ggml_scale_bias(ctx0, ggml_mul(ctx0, ggml_scale_bias(ctx0, idx_f, 1.0f, 1.0f), live), 1.0f, -1.0f);
++        *rows_out = ggml_cast(ctx0, rows_f, GGML_TYPE_I32);
++        cb(*rows_out, "qsa_rows", il);
++
++        // 0 for live, -inf for dead
++        ggml_tensor * m = ggml_cast(ctx0, ggml_log(ctx0, live), GGML_TYPE_F16);
++        m = ggml_reshape_4d(ctx0, m, m->ne[0], 1, 1, n_tokens);
++        cb(m, "qsa_rows_mask", il);
++        return m;
++    }
++
+     // keep the cells of the live picked pools and the tail, -inf elsewhere
+     // all retained cells are in the token's sequence, so the kq_mask is not needed
+     if (cparams.fused_top_k_mask) {
+@@ -964,7 +1008,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         ggml_tensor *             sel,
+         int64_t                   n_sel,
+         float                     kq_scale,
+-        int                       il) {
++        int                       il,
++        ggml_tensor *             rows) {
+     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
+     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
+     if (inp->self_k_rot[il]) {
+@@ -998,6 +1043,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+ 
++    if (rows) {
++        // qwen4-lab: each token is its own slice with its own row list
++        GGML_ASSERT(k->ne[3] == 1);
++        static const bool qsa_gqa_env = [] { const char * e = getenv("LLAMA_QSA_GQA"); return !(e && e[0] == '0'); }();
++        const int64_t n_head_q  = q->ne[1];
++        const int64_t n_head_kv = k->ne[1];
++        const int64_t gqa       = n_head_q / n_head_kv;
++        if (qsa_gqa_env && gqa == 8 && q->ne[0] == 256 && ggml_is_contiguous(q)) {
++            // qwen4-lab: the gqa heads of one KV head become the query rows of the slice, so one CUDA block
++            // reads each picked K/V row once for all of them: q [D, gqa, n_head_kv, n_tokens]
++            ggml_tensor * q4 = ggml_reshape_4d(ctx0, q, q->ne[0], gqa, n_head_kv, n_tokens);
++            ggml_tensor * kp = ggml_permute(ctx0, k, 0, 2, 1, 3); // [D, n_kv, n_head_kv, 1]
++            ggml_tensor * vp = ggml_permute(ctx0, v, 0, 2, 1, 3);
++            ggml_tensor * m8 = ggml_repeat_4d(ctx0, sel, sel->ne[0], gqa, 1, n_tokens);
++            ggml_tensor * cur = ggml_flash_attn_ext_rows(ctx0, q4, kp, vp, m8, rows, kq_scale, 0.0f, 0.0f);
++            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, cur, il});
++            ggml_prec_set_acc(cur, GGML_PREC_F32);
++            // result [D, n_head_kv, gqa, n_tokens] -> heads in q order (h = i_gqa + gqa*kv_head)
++            cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 0, 2, 1, 3));
++            cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*n_head_q, n_tokens);
++            cb(cur, "kqv_out", il);
++            if (inp->self_v_rot[il]) {
++                cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
++            }
++            return cur;
++        }
++        ggml_tensor * cur = build_attn_mha(q, k, v, sel, rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
++        cb(cur, "kqv_out", il);
++        if (inp->self_v_rot[il]) {
++            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
++        }
++        return cur;
++    }
++
+     // the selection replaces the kq_mask: split it into the streams of the K view
+     const int64_t n_stream = k->ne[3];
+     GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+@@ -1028,7 +1107,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
+     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+ 
+-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
++    // qwen4-lab: LLAMA_QSA_ROWS=0 turns the row lists off; on by default for quantized single-stream caches
++    static const bool qsa_rows_env = [] { const char * e = getenv("LLAMA_QSA_ROWS"); return !(e && e[0] == '0'); }();
++    bool use_rows = false;
++    if (qsa && qsa_rows_env && cparams.flash_attn) {
++        ggml_tensor * k_probe = mctx_hyb->get_attn()->get_k(ctx0, il);
++        use_rows = ggml_is_quantized(k_probe->type) && k_probe->ne[3] == 1;
++    }
++    ggml_tensor * qsa_rows = nullptr;
++    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, use_rows ? &qsa_rows : nullptr) : nullptr;
+ 
+     // Qwen3Next uses a single Q projection that outputs query + gate
+     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
+@@ -1072,7 +1159,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+     if (sel) {
+-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
++        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il, qsa_rows);
+     } else {
+         cur = build_attn(inp,
+                     nullptr, nullptr,

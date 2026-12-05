@@ -1,0 +1,107 @@
+From 5940a7df22bdc124fe6a5bfa9c4d940211bb033f Mon Sep 17 00:00:00 2001
+From: Kivanc <93935225+alchemistkiv@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:50:39 +0300
+Subject: [PATCH 8/8] exp-0512: route mapped sparse KV multi-token batches
+ (MTP/DFlash2/prefill) through rows_chunked union gather
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn.cu | 27 ++++++++++++++++++++-------
+ src/models/qwen4exp.cpp     | 11 ++++++-----
+ 2 files changed, 26 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 9ac805b..2e6f51f 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -641,6 +641,8 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
+     }
+ }
+ 
++static int ggml_cuda_fattn_rows_chunk_size();
++
+ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+ #ifndef FLASH_ATTN_AVAILABLE
+     GGML_UNUSED(device); GGML_UNUSED(dst);
+@@ -778,7 +780,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         // qwen4-lab: many slices (prefill, one query each) go to the MMA kernel, which shares each K/V row
+         // over the gqa heads; GGML_CUDA_FA_ROWS_MMA_MIN (default 32) slices and up
+         static const int64_t rows_mma_min = [] { const char * e = getenv("GGML_CUDA_FA_ROWS_MMA_MIN"); return e ? (int64_t) atoll(e) : (int64_t) 32; }();
+-        const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 && Q->ne[3] < rows_mma_min &&
++        const bool mapped_kv_pick = ggml_cuda_tensor_is_mapped(K) || ggml_cuda_tensor_is_mapped(V);
++        const int64_t eff_mma_min = (mapped_kv_pick && ggml_cuda_fattn_rows_chunk_size() > 0 &&
++            (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q5_0) &&
++            (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q5_0)) ? 2 : rows_mma_min;
++        const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 && Q->ne[3] < eff_mma_min &&
+             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+             (Q->ne[1] == 1 || (Q->ne[0] == 256 && Q->ne[1] == 8)) && logit_softcap == 0.0f &&
+             ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+@@ -1254,9 +1260,9 @@ static void ggml_cuda_fattn_rows_run_subchunk(ggml_backend_cuda_context & ctx, g
+     ggml_tensor Qc = *Q;  Qc.ne[3] = c; Qc.data = (char *) Q->data + s0*Q->nb[3];
+     ggml_tensor Mc = *M;  Mc.ne[3] = c; Mc.data = (char *) M->data + s0*M->nb[3];
+     ggml_tensor Rc = *R;  Rc.ne[1] = c; Rc.data = list;
+-    ggml_tensor Kcd = *K; Kcd.type = GGML_TYPE_F16; Kcd.ne[1] = L.ucap; Kcd.data = Kc; Kcd.view_src = nullptr; Kcd.view_offs = 0;
++    ggml_tensor Kcd = *K; Kcd.type = GGML_TYPE_F16; Kcd.ne[1] = L.ucap; Kcd.data = Kc; Kcd.view_src = nullptr; Kcd.view_offs = 0; Kcd.buffer = nullptr;
+     Kcd.nb[0] = sizeof(half); Kcd.nb[2] = K->ne[0]*sizeof(half); Kcd.nb[1] = K->ne[2]*Kcd.nb[2]; Kcd.nb[3] = L.ucap*Kcd.nb[1];
+-    ggml_tensor Vcd = *V; Vcd.type = GGML_TYPE_F16; Vcd.ne[1] = L.ucap; Vcd.data = Vc; Vcd.view_src = nullptr; Vcd.view_offs = 0;
++    ggml_tensor Vcd = *V; Vcd.type = GGML_TYPE_F16; Vcd.ne[1] = L.ucap; Vcd.data = Vc; Vcd.view_src = nullptr; Vcd.view_offs = 0; Vcd.buffer = nullptr;
+     Vcd.nb[0] = sizeof(half); Vcd.nb[2] = V->ne[0]*sizeof(half); Vcd.nb[1] = V->ne[2]*Vcd.nb[2]; Vcd.nb[3] = L.ucap*Vcd.nb[1];
+     ggml_tensor Dc = *dst; Dc.ne[3] = c; Dc.data = (char *) dst->data + s0*dst->nb[3];
+     Dc.src[0] = &Qc; Dc.src[1] = &Kcd; Dc.src[2] = &Vcd; Dc.src[3] = &Mc; Dc.src[5] = &Rc;
+@@ -1282,13 +1288,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+     GGML_ASSERT(K != nullptr);
+     GGML_ASSERT(V != nullptr);
+ 
+-    // skip permanent full-cache F16 scratch reservation for mapped KV; decode/prefill use small transient pool buffers
++    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
++
++    // skip permanent full-cache F16 scratch reservation for mapped KV; rows_chunked uses bounded compact scratch
+     if (ggml_cuda_tensor_is_mapped(K) || ggml_cuda_tensor_is_mapped(V)) {
++        ggml_cuda_fattn_rows_layout rows_layout;
++        if (kernel == BEST_FATTN_KERNEL_MMA_F16 && ggml_cuda_fattn_rows_layout_get(dst, rows_layout)) {
++            return rows_layout.end;
++        }
+         return ggml_nbytes(dst);
+     }
+ 
+-    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+-
+     bool need_f16_K = false;
+     bool need_f16_V = false;
+ 
+@@ -1723,7 +1733,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+ #if !defined(GGML_USE_MUSA)
+     const bool mapped_kv = ggml_cuda_tensor_is_mapped(dst->src[1]) || ggml_cuda_tensor_is_mapped(dst->src[2]);
+-    if (mapped_kv && (dst->src[5] == nullptr || dst->src[0]->ne[1] > 1 || kernel != BEST_FATTN_KERNEL_VEC)) {
++    ggml_cuda_fattn_rows_layout mapped_rows_layout;
++    const bool mapped_rows_chunked = mapped_kv && kernel == BEST_FATTN_KERNEL_MMA_F16 && dst->src[5] != nullptr &&
++        ggml_cuda_fattn_rows_layout_get(dst, mapped_rows_layout);
++    if (mapped_kv && !mapped_rows_chunked && (dst->src[5] == nullptr || dst->src[0]->ne[1] > 1 || kernel != BEST_FATTN_KERNEL_VEC)) {
+         ggml_cuda_flash_attn_ext_mapped_prefill(ctx, dst);
+         return;
+     }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index cf0020f..a9003d6 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1216,13 +1216,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // qwen4-lab: LLAMA_QSA_ROWS_MAXTOK (default 16): row lists only for small ubatches (decode, MTP verify);
+     // larger ubatches (prefill) use the dense masked MMA path, which is faster there
+     static const int64_t qsa_rows_maxtok = [] { const char * e = getenv("LLAMA_QSA_ROWS_MAXTOK"); return e ? (int64_t) atoll(e) : (int64_t) 16; }();
+-    if (qsa && cparams.flash_attn) {
++    if (qsa && qsa_rows_env && cparams.flash_attn && n_tokens <= qsa_rows_maxtok) {
+         ggml_tensor * k_probe = mctx_hyb->get_attn()->get_k(ctx0, il);
+         if (cparams.kv_offload_sparse) {
+-            // PR #33774: compact kv_rows on single-token decode (1x coalesced PCIe gather in VRAM);
+-            // multi-token batches use dense [n_kv, n_tokens] mask for ggml_cuda_flash_attn_ext_mapped_prefill
+-            use_rows = (n_tokens == 1) && k_probe->ne[3] == 1;
+-        } else if (qsa_rows_env && n_tokens <= qsa_rows_maxtok) {
++            // Mapped sparse KV: allow kv_rows for single-token decode (vec 1x gather) AND multi-token
++            // batches (MTP verify / prefill via rows_chunked union gather) when K/V are q8_0/q5_0.
++            const bool chunk_ok = k_probe->type == GGML_TYPE_Q8_0 || k_probe->type == GGML_TYPE_Q5_0;
++            use_rows = k_probe->ne[3] == 1 && (n_tokens == 1 || chunk_ok);
++        } else {
+             use_rows = ggml_is_quantized(k_probe->type) && k_probe->ne[3] == 1;
+         }
+     }

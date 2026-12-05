@@ -1,0 +1,44 @@
+From 8b6f1c89bede0ab2afda933aafaca87031759bad Mon Sep 17 00:00:00 2001
+From: Kivanc <93935225+alchemistkiv@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 11:48:30 +0300
+Subject: [PATCH 2/8] qwen4-lab: hybrid rows dispatch (LLAMA_QSA_ROWS_MAXTOK),
+ multi-slice kv_rows to MMA (GGML_CUDA_FA_ROWS_MMA_MIN)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn.cu | 5 ++++-
+ src/models/qwen4exp.cpp     | 5 ++++-
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 7c93ba7..1fc221a 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -775,7 +775,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
+-        const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
++        // qwen4-lab: many slices (prefill, one query each) go to the MMA kernel, which shares each K/V row
++        // over the gqa heads; GGML_CUDA_FA_ROWS_MMA_MIN (default 32) slices and up
++        static const int64_t rows_mma_min = [] { const char * e = getenv("GGML_CUDA_FA_ROWS_MMA_MIN"); return e ? (int64_t) atoll(e) : (int64_t) 32; }();
++        const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 && Q->ne[3] < rows_mma_min &&
+             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+             (Q->ne[1] == 1 || (Q->ne[0] == 256 && Q->ne[1] == 8)) && logit_softcap == 0.0f &&
+             ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 65f7c00..3b5070a 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1110,7 +1110,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // qwen4-lab: LLAMA_QSA_ROWS=0 turns the row lists off; on by default for quantized single-stream caches
+     static const bool qsa_rows_env = [] { const char * e = getenv("LLAMA_QSA_ROWS"); return !(e && e[0] == '0'); }();
+     bool use_rows = false;
+-    if (qsa && qsa_rows_env && cparams.flash_attn) {
++    // qwen4-lab: LLAMA_QSA_ROWS_MAXTOK (default 16): row lists only for small ubatches (decode, MTP verify);
++    // larger ubatches (prefill) use the dense masked MMA path, which is faster there
++    static const int64_t qsa_rows_maxtok = [] { const char * e = getenv("LLAMA_QSA_ROWS_MAXTOK"); return e ? (int64_t) atoll(e) : (int64_t) 16; }();
++    if (qsa && qsa_rows_env && cparams.flash_attn && n_tokens <= qsa_rows_maxtok) {
+         ggml_tensor * k_probe = mctx_hyb->get_attn()->get_k(ctx0, il);
+         use_rows = ggml_is_quantized(k_probe->type) && k_probe->ne[3] == 1;
+     }

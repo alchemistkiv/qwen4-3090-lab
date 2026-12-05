@@ -1,0 +1,518 @@
+From 95bef6e3db4b64830f91bb241c7e752f7f543c5e Mon Sep 17 00:00:00 2001
+From: Kivanc <93935225+alchemistkiv@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:16:39 +0300
+Subject: [PATCH 4/8] qwen4-lab: C per-chunk union of kv_rows for the MMA
+ prefill path (GGML_CUDA_FA_ROWS_CHUNK, compact f16 K/V), D indexer scored in
+ token chunks (LLAMA_QSA_IDX_CHUNK, measured negative), debug envs
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn.cu | 358 +++++++++++++++++++++++++++++++++++-
+ src/llama-context.cpp       |  29 +++
+ src/models/qwen4exp.cpp     |  53 +++++-
+ 3 files changed, 430 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 1fc221a..13be99a 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -887,6 +887,348 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     return tile_kernel;
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------
++// qwen4-lab: per-chunk union of the kv_rows lists.
++// Without this the MMA kernel gets a quantized K/V cache converted to f16 in full (n_kv rows each), 512 MiB at 256K.
++// Here the slices (one token each) are processed GGML_CUDA_FA_ROWS_CHUNK (opt in, 32 or 64 recommended, default 0 = off) at a time: the rows
++// that the chunk's lists touch are marked in a bitmap, ranked by a prefix popcount, converted into a compact f16
++// buffer of at most chunk*list_len + 1 rows and the lists are remapped to slots. Slot 0 holds row 0 (padding reads it).
++// K/V stay bit identical to the full conversion, only the stream-K split of the kernel differs (fixup order).
++
++static int ggml_cuda_fattn_rows_chunk_size() {
++    static const int c = [] { const char * e = getenv("GGML_CUDA_FA_ROWS_CHUNK"); return e ? atoi(e) : 0; }();
++    return c;
++}
++
++struct ggml_cuda_fattn_rows_layout {
++    int64_t C, list_len, n_kv, row_elems, n_words, ucap;
++    size_t  off_K, off_V, off_bm, off_base, off_rowmap, off_list, end; // from dst->data
++};
++
++static bool ggml_cuda_fattn_rows_kv_ok(const ggml_tensor * t, const int64_t row_elems) {
++    if (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q5_0) {
++        return false;
++    }
++    const size_t ts = ggml_type_size(t->type);
++    const size_t bs = ggml_blck_size(t->type);
++    return t->ne[3] == 1 && t->ne[0]*t->ne[2] == row_elems && t->nb[2]*bs == (size_t) t->ne[0]*ts &&
++        t->nb[1] == (size_t) t->ne[2]*t->nb[2] && ggml_is_contiguously_allocated(t);
++}
++
++static bool ggml_cuda_fattn_rows_layout_get(const ggml_tensor * dst, ggml_cuda_fattn_rows_layout & L) {
++    const int C = ggml_cuda_fattn_rows_chunk_size();
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    const ggml_tensor * M = dst->src[3];
++    const ggml_tensor * R = dst->src[5];
++    if (C <= 0 || !R || !M || R->type != GGML_TYPE_I32 || !ggml_is_contiguous(R) || R->ne[1] != Q->ne[3] || M->ne[3] != Q->ne[3]) {
++        return false;
++    }
++    if (dst->src[6] || dst->src[7]) {
++        return false;
++    }
++    const int64_t row_elems = K->ne[0]*K->ne[2];
++    if (row_elems % 32 != 0 || V->ne[0]*V->ne[2] != row_elems || K->ne[1] != V->ne[1]) {
++        return false;
++    }
++    if (!ggml_cuda_fattn_rows_kv_ok(K, row_elems) || !ggml_cuda_fattn_rows_kv_ok(V, row_elems)) {
++        return false;
++    }
++    // K and V are views of the cache tensors; a V that is a view of K (MLA) keeps the old path
++    if ((V->view_src && (V->view_src == K || V->view_src == K->view_src)) || (K->ne[1] % 32) != 0) {
++        return false;
++    }
++    L.C         = C;
++    L.list_len  = R->ne[0];
++    L.n_kv      = K->ne[1];
++    L.row_elems = row_elems;
++    L.n_words   = L.n_kv/32;
++    L.ucap      = std::min<int64_t>(L.n_kv, (int64_t) C*L.list_len) + 1;
++    size_t o = GGML_PAD(ggml_nbytes(dst), 128);
++    L.off_K       = o; o += GGML_PAD((size_t) L.ucap*row_elems*sizeof(half), 128);
++    L.off_V       = o; o += GGML_PAD((size_t) L.ucap*row_elems*sizeof(half), 128);
++    L.off_bm      = o; o += GGML_PAD((size_t) L.n_words*sizeof(uint32_t), 128);
++    L.off_base    = o; o += GGML_PAD((size_t) (L.n_words + 1)*sizeof(uint32_t), 128);
++    L.off_rowmap  = o; o += GGML_PAD((size_t) L.ucap*sizeof(int32_t), 128);
++    L.off_list    = o; o += GGML_PAD((size_t) C*L.list_len*sizeof(int32_t), 128);
++    L.end         = o;
++    return true;
++}
++
++static __global__ void ggml_cuda_fattn_rows_mark(const int32_t * __restrict__ lists, const int64_t n, const int32_t n_rows, uint32_t * bm) {
++    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int32_t r = lists[i];
++    if (r < 0 || r >= n_rows) {
++        return;
++    }
++    const uint32_t bit = 1u << (r & 31);
++    if (!(((volatile uint32_t *) bm)[r >> 5] & bit)) {
++        atomicOr(bm + (r >> 5), bit);
++    }
++}
++
++// one block: base[w] = slot of the first marked row of word w (slot 0 is the padding row), rowmap[slot] = row
++static __global__ void ggml_cuda_fattn_rows_scan(const uint32_t * __restrict__ bm, uint32_t * __restrict__ base, int32_t * __restrict__ rowmap, const int n_words) {
++    __shared__ uint32_t warp_sum[32];
++    const int wpt = (n_words + blockDim.x - 1)/blockDim.x;
++    const int w0  = threadIdx.x*wpt;
++    const int w1  = min(w0 + wpt, n_words);
++    uint32_t sum = 0;
++    for (int w = w0; w < w1; ++w) {
++        sum += __popc(bm[w]);
++    }
++    // block exclusive scan
++    uint32_t incl = sum;
++    for (int o = 1; o < 32; o <<= 1) {
++        const uint32_t v = __shfl_up_sync(0xffffffff, incl, o);
++        if ((threadIdx.x & 31) >= o) {
++            incl += v;
++        }
++    }
++    if ((threadIdx.x & 31) == 31) {
++        warp_sum[threadIdx.x >> 5] = incl;
++    }
++    __syncthreads();
++    uint32_t woff = 0;
++    for (int i = 0; i < (int) (threadIdx.x >> 5); ++i) {
++        woff += warp_sum[i];
++    }
++    uint32_t off = 1 + woff + incl - sum;
++    for (int w = w0; w < w1; ++w) {
++        base[w] = off;
++        uint32_t v = bm[w];
++        while (v) {
++            const int b = __ffs(v) - 1;
++            rowmap[off++] = w*32 + b;
++            v &= v - 1;
++        }
++    }
++    if (threadIdx.x == blockDim.x - 1) {
++        base[n_words] = off; // slots in use, including the padding slot
++    }
++    if (threadIdx.x == 0) {
++        rowmap[0] = 0;
++    }
++}
++
++static __global__ void ggml_cuda_fattn_rows_remap(const int32_t * __restrict__ src, int32_t * __restrict__ dst, const int64_t n, const int32_t n_rows,
++        const uint32_t * __restrict__ bm, const uint32_t * __restrict__ base) {
++    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int32_t r = src[i];
++    if (r < 0 || r >= n_rows) {
++        dst[i] = -1;
++        return;
++    }
++    const int w = r >> 5;
++    dst[i] = base[w] + __popc(bm[w] & ((1u << (r & 31)) - 1u));
++}
++
++// 16 values of one half block (q8_0: 32 values per 34 bytes, q5_0: 32 values per 22 bytes), one lane each
++template <ggml_type type>
++static __device__ __forceinline__ void ggml_cuda_fattn_rows_conv16(const char * __restrict__ row, half * __restrict__ out, const int hb) {
++    const int b = hb >> 1;
++    const int h = hb & 1;
++    if constexpr (type == GGML_TYPE_Q8_0) {
++        const char * blk = row + (size_t) b*sizeof(block_q8_0);
++        const half  d  = *(const half *) blk;
++        const short * qs = (const short *) (blk + 2) + 8*h;
++        uint4 buf[2];
++        half2 * r = (half2 *) buf;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const short s = qs[i];
++            const int q0 = (signed char) (s & 0xff);
++            const int q1 = (signed char) ((s >> 8) & 0xff);
++            r[i] = __hmul2(make_half2(__int2half_rn(q0), __int2half_rn(q1)), __half2half2(d));
++        }
++        uint4 * o = (uint4 *) out;
++        o[0] = buf[0];
++        o[1] = buf[1];
++    } else {
++        const char * blk = row + (size_t) b*sizeof(block_q5_0);
++        const float d  = __half2float(*(const half *) blk);
++        const unsigned short * qhp = (const unsigned short *) (blk + 2);
++        const uint32_t qh = (uint32_t) qhp[0] | ((uint32_t) qhp[1] << 16);
++        const unsigned char * qs = (const unsigned char *) (blk + 6);
++        uint4 lob, hib;
++        half * lo = (half *) &lob;
++        half * hi = (half *) &hib;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int j = 8*h + i;
++            const int x0 = (qs[j] & 0xf) | (((qh >> j) << 4) & 0x10);
++            const int x1 = (qs[j] >>  4) | ((qh >> (j + 12)) & 0x10);
++            lo[i] = __float2half(((float) x0 - 16.0f)*d);
++            hi[i] = __float2half(((float) x1 - 16.0f)*d);
++        }
++        // output order: values 0..15 of the block, then 16..31
++        half * o = out; // caller passes &out[b*32 + 8*h]: lo at +0, hi at +16
++        *(uint4 *) (o)      = lob;
++        *(uint4 *) (o + 16) = hib;
++    }
++}
++
++template <ggml_type type>
++static __device__ __forceinline__ void ggml_cuda_fattn_rows_conv_row(const char * __restrict__ row, half * __restrict__ out, const int row_elems, const int lane) {
++    const int nhb = row_elems/16;
++    for (int hb = lane; hb < nhb; hb += 32) {
++        if constexpr (type == GGML_TYPE_Q8_0) {
++            ggml_cuda_fattn_rows_conv16<type>(row, out + hb*16, hb);
++        } else {
++            ggml_cuda_fattn_rows_conv16<type>(row, out + (hb >> 1)*32 + 8*(hb & 1), hb);
++        }
++    }
++}
++
++// warp per slot: K and V rows of rowmap[slot] into the compact f16 buffers
++template <ggml_type type_K, ggml_type type_V>
++static __global__ void ggml_cuda_fattn_rows_gather(const char * __restrict__ K, const char * __restrict__ V,
++        half * __restrict__ Kc, half * __restrict__ Vc, const int32_t * __restrict__ rowmap, const uint32_t * __restrict__ base,
++        const int n_words, const int row_elems, const size_t k_row_bytes, const size_t v_row_bytes) {
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    const int count = (int) base[n_words];
++    for (int slot = blockIdx.x*(blockDim.x >> 5) + warp; slot < count; slot += gridDim.x*(blockDim.x >> 5)) {
++        const int64_t row = rowmap[slot];
++        ggml_cuda_fattn_rows_conv_row<type_K>(K + row*k_row_bytes, Kc + (int64_t) slot*row_elems, row_elems, lane);
++        ggml_cuda_fattn_rows_conv_row<type_V>(V + row*v_row_bytes, Vc + (int64_t) slot*row_elems, row_elems, lane);
++    }
++}
++
++template <ggml_type type_K, ggml_type type_V>
++static void ggml_cuda_fattn_rows_launch_gather(cudaStream_t stream, const ggml_tensor * K, const ggml_tensor * V, half * Kc, half * Vc,
++        const int32_t * rowmap, const uint32_t * base, const ggml_cuda_fattn_rows_layout & L) {
++    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
++    ggml_cuda_fattn_rows_gather<type_K, type_V><<<nsm*4, 256, 0, stream>>>((const char *) K->data, (const char *) V->data, Kc, Vc,
++        rowmap, base, (int) L.n_words, (int) L.row_elems, K->nb[1], V->nb[1]);
++}
++
++static void ggml_cuda_flash_attn_ext_mma_f16_rows_chunked(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_fattn_rows_layout & L);
++
++// debug: every list entry's compact row must equal the fully converted row (bitwise), padding must stay -1
++static __global__ void ggml_cuda_fattn_rows_verify(const int32_t * __restrict__ orig, const int32_t * __restrict__ remap,
++        const half * __restrict__ Kc, const half * __restrict__ Vc, const half * __restrict__ Kf, const half * __restrict__ Vf,
++        const int32_t n_rows, const int row_elems, unsigned int * __restrict__ bad) {
++    const int64_t e = blockIdx.x;
++    const int32_t r = orig[e];
++    const int32_t s = remap[e];
++    if (r < 0 || r >= n_rows) {
++        if (threadIdx.x == 0 && s != -1) {
++            atomicAdd(bad + 2, 1u);
++        }
++        return;
++    }
++    if (s < 0) {
++        if (threadIdx.x == 0) {
++            atomicAdd(bad + 2, 1u);
++        }
++        return;
++    }
++    for (int j = threadIdx.x; j < row_elems; j += blockDim.x) {
++        if (*(const unsigned short *) (Kc + (int64_t) s*row_elems + j) != *(const unsigned short *) (Kf + (int64_t) r*row_elems + j)) {
++            atomicAdd(bad + 0, 1u);
++        }
++        if (*(const unsigned short *) (Vc + (int64_t) s*row_elems + j) != *(const unsigned short *) (Vf + (int64_t) r*row_elems + j)) {
++            atomicAdd(bad + 1, 1u);
++        }
++    }
++}
++
++static void ggml_cuda_flash_attn_ext_mma_f16_rows_chunked(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_fattn_rows_layout & L) {
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    const ggml_tensor * M = dst->src[3];
++    const ggml_tensor * R = dst->src[5];
++
++    cudaStream_t stream = ctx.stream();
++    char * ex = (char *) dst->data;
++    half *     Kc     = (half *)     (ex + L.off_K);
++    half *     Vc     = (half *)     (ex + L.off_V);
++    uint32_t * bm     = (uint32_t *) (ex + L.off_bm);
++    uint32_t * base   = (uint32_t *) (ex + L.off_base);
++    int32_t *  rowmap = (int32_t *)  (ex + L.off_rowmap);
++    int32_t *  list   = (int32_t *)  (ex + L.off_list);
++
++    static const bool stats = getenv("GGML_CUDA_FA_ROWS_CHUNK_STATS") != nullptr;
++    static int64_t st_calls = 0, st_sum = 0, st_max = 0;
++
++    const int64_t T = Q->ne[3];
++    for (int64_t s0 = 0; s0 < T; s0 += L.C) {
++        const int64_t c = std::min<int64_t>(L.C, T - s0);
++        const int64_t n = c*L.list_len;
++        const int32_t * lists = (const int32_t *) R->data + s0*L.list_len;
++
++        CUDA_CHECK(cudaMemsetAsync(bm, 0, L.n_words*sizeof(uint32_t), stream));
++        ggml_cuda_fattn_rows_mark<<<(n + 255)/256, 256, 0, stream>>>(lists, n, (int32_t) L.n_kv, bm);
++        ggml_cuda_fattn_rows_scan<<<1, 1024, 0, stream>>>(bm, base, rowmap, (int) L.n_words);
++        switch (K->type) {
++            case GGML_TYPE_Q8_0:
++                if (V->type == GGML_TYPE_Q8_0) { ggml_cuda_fattn_rows_launch_gather<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(stream, K, V, Kc, Vc, rowmap, base, L); }
++                else                           { ggml_cuda_fattn_rows_launch_gather<GGML_TYPE_Q8_0, GGML_TYPE_Q5_0>(stream, K, V, Kc, Vc, rowmap, base, L); }
++                break;
++            default:
++                if (V->type == GGML_TYPE_Q8_0) { ggml_cuda_fattn_rows_launch_gather<GGML_TYPE_Q5_0, GGML_TYPE_Q8_0>(stream, K, V, Kc, Vc, rowmap, base, L); }
++                else                           { ggml_cuda_fattn_rows_launch_gather<GGML_TYPE_Q5_0, GGML_TYPE_Q5_0>(stream, K, V, Kc, Vc, rowmap, base, L); }
++                break;
++        }
++        ggml_cuda_fattn_rows_remap<<<(n + 255)/256, 256, 0, stream>>>(lists, list, n, (int32_t) L.n_kv, bm, base);
++        CUDA_CHECK(cudaGetLastError());
++
++        static const bool verify = getenv("GGML_CUDA_FA_ROWS_CHUNK_VERIFY") != nullptr;
++        static int n_verified = 0;
++        if (verify && n_verified < 400) {
++            // full conversions of K and V (the old path), compared bit for bit with the compact buffers
++            ggml_cuda_pool_alloc<half> Kf(ctx.pool(), (size_t) L.n_kv*L.row_elems);
++            ggml_cuda_pool_alloc<half> Vf(ctx.pool(), (size_t) L.n_kv*L.row_elems);
++            ggml_cuda_pool_alloc<unsigned int> bad(ctx.pool(), 4);
++            ggml_get_to_fp16_cuda(K->type)(K->data, Kf.get(), (int64_t) L.n_kv*L.row_elems, stream);
++            ggml_get_to_fp16_cuda(V->type)(V->data, Vf.get(), (int64_t) L.n_kv*L.row_elems, stream);
++            CUDA_CHECK(cudaMemsetAsync(bad.get(), 0, 4*sizeof(unsigned int), stream));
++            ggml_cuda_fattn_rows_verify<<<(unsigned int) n, 128, 0, stream>>>(lists, list, Kc, Vc, Kf.get(), Vf.get(), (int32_t) L.n_kv, (int) L.row_elems, bad.get());
++            unsigned int h[4] = {0, 0, 0, 0};
++            CUDA_CHECK(cudaMemcpyAsync(h, bad.get(), sizeof(h), cudaMemcpyDeviceToHost, stream));
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++            if (h[0] || h[1] || h[2] || n_verified % 100 == 0) {
++                fprintf(stderr, "fattn rows verify: chunk %d (n_kv %lld, types %s/%s): K mismatches %u, V mismatches %u, list errors %u\n",
++                    n_verified, (long long) L.n_kv, ggml_type_name(K->type), ggml_type_name(V->type), h[0], h[1], h[2]);
++            }
++            n_verified++;
++        }
++
++        if (stats) {
++            uint32_t used = 0;
++            CUDA_CHECK(cudaMemcpyAsync(&used, base + L.n_words, sizeof(used), cudaMemcpyDeviceToHost, stream));
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++            st_calls++; st_sum += used; st_max = std::max<int64_t>(st_max, used);
++            if (st_calls % 5000 == 0) {
++                fprintf(stderr, "fattn rows chunk: %lld chunks, mean union %.0f rows, max %lld (list_len %lld, chunk %lld, cap %lld)\n",
++                    (long long) st_calls, (double) st_sum/st_calls, (long long) st_max, (long long) L.list_len, (long long) c, (long long) L.ucap);
++            }
++        }
++
++        // shallow copies of Q, mask, dst with c slices, f16 K/V holding the union and the remapped lists
++        ggml_tensor Qc = *Q;  Qc.ne[3] = c; Qc.data = (char *) Q->data + s0*Q->nb[3];
++        ggml_tensor Mc = *M;  Mc.ne[3] = c; Mc.data = (char *) M->data + s0*M->nb[3];
++        ggml_tensor Rc = *R;  Rc.ne[1] = c; Rc.data = list;
++        ggml_tensor Kcd = *K; Kcd.type = GGML_TYPE_F16; Kcd.ne[1] = L.ucap; Kcd.data = Kc; Kcd.view_src = nullptr; Kcd.view_offs = 0;
++        Kcd.nb[0] = sizeof(half); Kcd.nb[2] = K->ne[0]*sizeof(half); Kcd.nb[1] = K->ne[2]*Kcd.nb[2]; Kcd.nb[3] = L.ucap*Kcd.nb[1];
++        ggml_tensor Vcd = *V; Vcd.type = GGML_TYPE_F16; Vcd.ne[1] = L.ucap; Vcd.data = Vc; Vcd.view_src = nullptr; Vcd.view_offs = 0;
++        Vcd.nb[0] = sizeof(half); Vcd.nb[2] = V->ne[0]*sizeof(half); Vcd.nb[1] = V->ne[2]*Vcd.nb[2]; Vcd.nb[3] = L.ucap*Vcd.nb[1];
++        ggml_tensor Dc = *dst; Dc.ne[3] = c; Dc.data = (char *) dst->data + s0*dst->nb[3];
++        Dc.src[0] = &Qc; Dc.src[1] = &Kcd; Dc.src[2] = &Vcd; Dc.src[3] = &Mc; Dc.src[5] = &Rc;
++
++        ggml_cuda_flash_attn_ext_mma_f16(ctx, &Dc);
++    }
++}
++
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+ 
+@@ -917,6 +1259,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+             break;
+     }
+ 
++    ggml_cuda_fattn_rows_layout rows_layout;
++    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && ggml_cuda_fattn_rows_layout_get(dst, rows_layout)) {
++        return rows_layout.end;
++    }
++
+     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
+         ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
+ 
+@@ -934,9 +1281,14 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         case BEST_FATTN_KERNEL_VEC:
+             ggml_cuda_flash_attn_ext_vec(ctx, dst);
+             break;
+-        case BEST_FATTN_KERNEL_MMA_F16:
+-            ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+-            break;
++        case BEST_FATTN_KERNEL_MMA_F16: {
++            ggml_cuda_fattn_rows_layout rows_layout;
++            if (ggml_cuda_fattn_rows_layout_get(dst, rows_layout)) {
++                ggml_cuda_flash_attn_ext_mma_f16_rows_chunked(ctx, dst, rows_layout);
++            } else {
++                ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
++            }
++        } break;
+     }
+ }
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed..56332f4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3065,6 +3065,35 @@ ggml_cgraph * llama_context::graph_reserve(
+         hadamard_verified = true;
+     }
+ 
++    // qwen4-lab: LLAMA_DEBUG_BIGNODES=1 lists the largest tensors of the reserved graph (op, name, shape, type, count)
++    {
++        static const bool dbg_big = getenv("LLAMA_DEBUG_BIGNODES") != nullptr;
++        if (dbg_big && gf && n_tokens >= 512) {
++            struct big_t { std::string key; int cnt; size_t bytes; };
++            std::vector<big_t> bigs;
++            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++                const ggml_tensor * t = ggml_graph_node(gf, i);
++                if (t->view_src || ggml_nbytes(t) < (size_t) 4*1024*1024) {
++                    continue;
++                }
++                char buf[512];
++                snprintf(buf, sizeof(buf), "%s %s [%lld,%lld,%lld,%lld] %s", ggml_op_name(t->op), t->name,
++                    (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], ggml_type_name(t->type));
++                bool found = false;
++                for (auto & b : bigs) {
++                    if (b.key == buf) { b.cnt++; found = true; break; }
++                }
++                if (!found) {
++                    bigs.push_back({buf, 1, ggml_nbytes(t)});
++                }
++            }
++            std::sort(bigs.begin(), bigs.end(), [](const big_t & a, const big_t & b) { return a.bytes > b.bytes; });
++            for (size_t i = 0; i < bigs.size() && i < 60; ++i) {
++                fprintf(stderr, "bignode n_tokens=%u: %8.2f MiB x%d  %s\n", n_tokens, bigs[i].bytes/1048576.0, bigs[i].cnt, bigs[i].key.c_str());
++            }
++        }
++    }
++
+     this->n_input_tensors = llama_graph_n_input_tensors(gf);
+     this->n_outputs = save_n_outputs;
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 8ee484c..ded3a24 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -914,12 +914,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+-    cb(score, "indexer_score", il);
+-
+     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+-    cb(top_k, "indexer_top_k", il);
++
++    // qwen4-lab: with row lists the indexer scores [n_pool, n_tokens] are only needed for the top_k and the live flags
++    // of the picked pools, so score the tokens in chunks of LLAMA_QSA_IDX_CHUNK (default 0 = off; measured: raises the reserved compute buffer, do not use): each chunk's
++    // score tensor dies before the next one starts and the compute buffer holds one chunk instead of the whole ubatch
++    static const int64_t idx_chunk = [] { const char * e = getenv("LLAMA_QSA_IDX_CHUNK"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
++
++    static const int idx_mode = [] { const char * e = getenv("LLAMA_QSA_IDX_MODE"); return e ? atoi(e) : 0; }();
++
++    ggml_tensor * score     = nullptr;
++    ggml_tensor * top_k     = nullptr;
++    ggml_tensor * top_score = nullptr; // [1, n_top_pool, n_tokens], set when scored in chunks
++    if (rows_out && idx_chunk > 0 && n_tokens > idx_chunk) {
++        for (int64_t t0 = 0; t0 < n_tokens; t0 += idx_chunk) {
++            const int64_t tc = std::min<int64_t>(idx_chunk, n_tokens - t0);
++            ggml_tensor * q_j = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], tc, q->nb[1], q->nb[2], t0*q->nb[2]);
++            ggml_tensor * w_j = (idx_mode & 2) ? ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, tc), 1.0f/sqrtf((float) idx_dim))
++                                               : ggml_view_2d(ctx0, weights, weights->ne[0], tc, weights->nb[1], t0*weights->nb[1]);
++            ggml_tensor * m_j = ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, tc, inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]);
++            if (idx_mode & 4) {
++                q_j = ggml_cont(ctx0, q_j);
++            }
++            if (idx_mode & 8) {
++                m_j = ggml_cont(ctx0, m_j);
++            }
++            ggml_tensor * score_j = ggml_lightning_indexer(ctx0, q_j, pooled, w_j, m_j); // [n_pool, tc]
++            ggml_tensor * top_k_j = ggml_top_k(ctx0, score_j, n_top_pool);
++            ggml_tensor * top_score_j = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score_j, 1, n_pool, tc), top_k_j);
++            // expand per chunk, in order, so that the allocator can free score_j before the next chunk
++            if (!(idx_mode & 1)) {
++                ggml_build_forward_expand(gf, top_score_j);
++            }
++            top_k     = top_k     ? ggml_concat(ctx0, top_k,     top_k_j,     1) : top_k_j;
++            top_score = top_score ? ggml_concat(ctx0, top_score, top_score_j, 2) : top_score_j;
++        }
++        cb(top_k, "indexer_top_k", il);
++    } else {
++        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
++        cb(score, "indexer_score", il);
++
++        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
++        cb(top_k, "indexer_top_k", il);
++    }
+ 
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+@@ -934,7 +971,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         const int64_t ns = sidx->ne[0];
+         GGML_ASSERT(ns == inp_kpool->n_sel);
+ 
+-        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
++        if (!top_score) {
++            top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
++        }
+         ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+         live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+         ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
+@@ -1003,7 +1042,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
+     // some cells from several threads: map every dead slot to its own dump row, idx = dump + live*(idx - dump)
+     // a picked pool is live when visible: a visible score is a rectified sum >= 0, an invisible one is -inf
+-    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
++    top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+     ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+     live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+     // a tail cell is live unless it is the n_kv sentinel

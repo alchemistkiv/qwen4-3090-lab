@@ -1,0 +1,209 @@
+From 49dd8a5aeadccfda5dc59528ac13f648cf47c8f6 Mon Sep 17 00:00:00 2001
+From: Kivanc <93935225+alchemistkiv@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:10:45 +0300
+Subject: [PATCH 6/8] exp-0512: apply upstream PRs #33819 (top-k bitonic),
+ #33786 (qwen4exp cvec), #33695 (Qwen4 DFlash2 C++)
+
+Includes code from upstream PRs #33819 (Andrene), #33786 (eltkeyyy, merged upstream) and #33695 (n-belokopytov).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ common/speculative.cpp      |  3 ++-
+ ggml/src/ggml-cuda/top-k.cu | 22 +++++++++++++++++-----
+ include/llama.h             |  3 +++
+ src/llama-context.cpp       | 17 ++++++++++++-----
+ src/llama-context.h         |  2 +-
+ src/llama-cparams.h         |  8 +++++++-
+ src/models/qwen4exp.cpp     |  9 +++++++--
+ 7 files changed, 49 insertions(+), 15 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..4619766 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1115,8 +1115,9 @@ protected:
+         }
+ 
+         // turn on extraction of the target layers' input embeddings
++        const auto variant = llama_model_dflash_variant(model_dft);
+         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
++            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], variant);
+         }
+ 
+         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 2639a66..3696b2d 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -317,6 +317,14 @@ static void top_k_argsort_cuda(
+     }
+ }
+ 
++static __global__ void top_k_iota_kernel(int * __restrict__ dst, const int ncols, const int64_t nrows) {
++    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t total = nrows * ncols;
++    if (idx < total) {
++        dst[idx] = (int) (idx % ncols);
++    }
++}
++
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0   = dst->src[0];
+     const float *       src0_d = (const float *) src0->data;
+@@ -333,14 +341,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int64_t    k     = dst->ne[0];
+     ggml_cuda_pool & pool  = ctx.pool();
+ 
++    // GGML_OP_TOP_K output order is unspecified, so k == ncols needs no sort
++    if (k == ncols) {
++        constexpr int block_size = 256;
++        const int64_t total      = nrows * ncols;
++        const int     nblocks    = (int) ((total + block_size - 1) / block_size);
++        top_k_iota_kernel<<<nblocks, block_size, 0, stream>>>(dst_d, (int) ncols, nrows);
++        return;
++    }
++
+     const int device = ggml_cuda_get_device();
+ 
+-#ifdef CUB_TOP_K_AVAILABLE
+-    // a single row always uses DeviceTopK if available
+-    const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+-#else
+     const bool bitonic_short    = ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+-#endif // CUB_TOP_K_AVAILABLE
+     const bool bitonic_few_rows = nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD &&
+                                   ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS &&
+                                   nrows <= ggml_cuda_info().devices[device].nsm;
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..7b95feb 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1201,6 +1201,9 @@ extern "C" {
+     // Set whether the context outputs the input embeddings of a specific layer
+     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+ 
++    // Enable the input feature at lid for the given DFlash variant. The regular setter restores the default layer input.
++    LLAMA_API void llama_set_embeddings_layer_inp_for_draft(struct llama_context * ctx, uint32_t lid, enum llama_dflash_variant variant);
++
+     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
+     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 56332f4..c204eb8 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -211,7 +211,7 @@ llama_context::llama_context(
+     cparams.no_perf                 = params.no_perf;
+ 
+     // +1: id n_layer() taps the output of the last layer ("input" of the head)
+-    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
++    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, LLAMA_LAYER_INPUT_NONE);
+     cparams.embeddings_layer_inp_dev = false;
+     cparams.embeddings_nextn_dev     = false;
+     cparams.ctx_state_src            = nullptr;
+@@ -1437,12 +1437,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+     }
+ }
+ 
+-void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
+-    LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
++void llama_context::set_embeddings_layer_inp(uint32_t lid, llama_layer_input source) {
++    LLAMA_LOG_DEBUG("%s: lid = %u, source = %d\n", __func__, lid, source);
+ 
+     GGML_ASSERT(lid <= model.hparams.n_layer());
+ 
+-    cparams.embeddings_layer_inp[lid] = enable;
++    cparams.embeddings_layer_inp[lid] = source;
+ 
+     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
+     sched_need_reserve = true;
+@@ -4817,7 +4817,14 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+ }
+ 
+ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
+-    ctx->set_embeddings_layer_inp(lid, value);
++    ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
++}
++
++void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid, llama_dflash_variant variant) {
++    const auto & target = ctx->get_model();
++    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP && target.type == LLM_TYPE_35B_A3B &&
++                          variant == LLAMA_DFLASH_VARIANT_DFLASH2;
++    ctx->set_embeddings_layer_inp(lid, attn_mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT);
+ }
+ 
+ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..d953d7c 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -123,7 +123,7 @@ struct llama_context {
+ 
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
+-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
++    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
+     void set_embeddings_layer_inp_dev(bool value);
+ 
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e12..38e5df7 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -7,6 +7,12 @@
+ 
+ #define LLAMA_MAX_SEQ 256
+ 
++enum llama_layer_input : uint8_t {
++    LLAMA_LAYER_INPUT_NONE,
++    LLAMA_LAYER_INPUT_DEFAULT,
++    LLAMA_LAYER_INPUT_ATTN_MIX,
++};
++
+ struct llama_cparams {
+     uint32_t n_ctx;           // context size used during inference
+     uint32_t n_ctx_seq;       // context for a single sequence
+@@ -59,7 +65,7 @@ struct llama_cparams {
+     size_t moe_cache_size;
+     float  moe_cache_cpu_share;
+ 
+-    std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
++    std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e1cded6..ccb4bfd 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -533,7 +533,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        const auto capture = cparams.embeddings_layer_inp[il];
++        if (capture == LLAMA_LAYER_INPUT_DEFAULT) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -551,6 +552,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 model.layers[il].hc_attn_down_inject,
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
++        if (capture == LLAMA_LAYER_INPUT_ATTN_MIX) {
++            res->t_layer_inp[il] = cur;
++            cb(cur, "layer_inp", il);
++        }
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
+@@ -586,7 +591,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+ 
+-        // "l_last" is the layer output name that build_cvec and imatrix look for
++        res_hc = build_cvec(res_hc, il);
+         cb(res_hc, "l_last", il);
+     }
+ 
