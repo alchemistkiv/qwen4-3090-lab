@@ -4,6 +4,14 @@ Qwen4-35B-A3B'yi tek bir 24 GB RTX 3090'da 1.048.576 tokene kadar bağlam ve GPU
 
 Motor kodu [alchemistkiv/llama.cpp, `qwen4-3090-lab` dalı](https://github.com/alchemistkiv/llama.cpp/tree/qwen4-3090-lab) içinde: upstream `59b7165` üstüne 8 commit. Aynı commit'ler [`patches/`](patches) klasöründe.
 
+## Hızlı başlangıç (Windows, derleme yok)
+
+1. [Son sürümün](https://github.com/alchemistkiv/qwen4-3090-lab/releases/latest) bütün dosyalarını tek bir klasöre indir.
+2. İçine `models` klasörü aç, [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) klasöründeki iki dosyayı oraya koy (19,6 GB + 11 GB).
+3. `powershell -ExecutionPolicy Bypass -File quickstart.ps1` çalıştır. 512K bağlam, görüntü ve MTP açılır; `-Profile 256k` ile 256K.
+
+Gerekenler: Windows 10/11, 24 GB'lık bir RTX 30 kartı, NVIDIA sürücüsü 560 ya da üstü, 32 GB RAM, AVX2'li işlemci, Visual C++ 2015-2022 x64 çalışma kitaplığı. Adres `http://127.0.0.1:8080`.
+
 ## Öne çıkanlar
 
 - 1M bağlam + görüntü 22,2 GB VRAM'e sığıyor; 643K tokende decode 61,8 tok/s, okuma 832 tok/s, 5 olguluk iğne testi 5/5.

@@ -6,6 +6,27 @@ Engine code lives in [alchemistkiv/llama.cpp, branch `qwen4-3090-lab`](https://g
 
 Türkçe özet: [README.tr.md](README.tr.md)
 
+## Quick start (Windows, no build)
+
+1. Download every file of the [latest release](https://github.com/alchemistkiv/qwen4-3090-lab/releases/latest) into one folder: `llama-server.exe`, the three CUDA DLLs, `quickstart.ps1`, `mtp-subvocab-smart-48k.txt` and `mmproj-Qwen4-35B-A3B-Q5_0.gguf`.
+2. Make a `models` folder inside it and put both files of [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) there (19.6 GB + 11 GB, the second file is the n-gram table). With the Hugging Face CLI:
+
+   ```
+   hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ4_XS/*" --local-dir models
+   ```
+
+3. Run it:
+
+   ```
+   powershell -ExecutionPolicy Bypass -File quickstart.ps1
+   ```
+
+That starts the `512k-iq4xs-vision` profile from the table below: 524,288 tokens, vision, MTP. Add `-Profile 256k` for the 256K variant with a q8_0 V cache. The server listens on `http://127.0.0.1:8080`, with the OpenAI-compatible API under `/v1` and llama.cpp's web UI at `/`.
+
+You need Windows 10 or 11, an RTX 3090 or another 24 GB RTX 30-series card, an NVIDIA driver 560 or newer (tested with 616.56), 32 GB of RAM, a CPU with AVX2 and the [Visual C++ 2015-2022 x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). If you prefer the official vision projector, [`mmproj-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/blob/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf) from ggml-org works too and costs about 100 MB more VRAM.
+
+The 1M profiles run on the Q6Dense-VisionFast hybrid. It is not uploaded, so for those you build the quant with the scripts below. On Linux or other GPUs, build from source.
+
 ## Results
 
 | Profile | Model file | Context | Decode, tok/s | Prefill, tok/s | Peak VRAM | Checks |
